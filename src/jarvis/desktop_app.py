@@ -12,14 +12,47 @@ import subprocess
 import signal
 import psutil
 import threading
+import traceback
 from pathlib import Path
 from typing import Optional
 from PyQt6.QtWidgets import QApplication, QSystemTrayIcon, QMenu, QMainWindow, QTextEdit, QVBoxLayout, QWidget
 from PyQt6.QtGui import QIcon, QAction, QFont, QTextCursor
-from PyQt6.QtCore import QTimer, Qt, pyqtSignal, QObject
+from PyQt6.QtCore import QTimer, Qt, pyqtSignal, QObject, QThread
 
-from .debug import debug_log
-from .config import _default_config_path, _default_db_path
+from jarvis.debug import debug_log
+from jarvis.config import _default_config_path, _default_db_path
+
+
+def setup_crash_logging():
+    """Set up crash logging for the bundled app to capture startup errors."""
+    if getattr(sys, 'frozen', False):
+        # Running as bundled app
+        log_dir = Path.home() / "Library" / "Logs" if sys.platform == "darwin" else Path.home()
+        log_file = log_dir / "jarvis_desktop_crash.log"
+
+        try:
+            log_dir.mkdir(parents=True, exist_ok=True)
+
+            # Redirect stdout and stderr to log file
+            log_handle = open(log_file, 'w', encoding='utf-8')
+            sys.stdout = log_handle
+            sys.stderr = log_handle
+
+            print(f"=== Jarvis Desktop App Crash Log ===")
+            print(f"Timestamp: {__import__('datetime').datetime.now()}")
+            print(f"Platform: {sys.platform}")
+            print(f"Python: {sys.version}")
+            print(f"Executable: {sys.executable}")
+            print(f"Frozen: {getattr(sys, 'frozen', False)}")
+            print(f"Bundle dir: {getattr(sys, '_MEIPASS', 'N/A')}")
+            print("=" * 50)
+            print()
+
+            return log_file
+        except Exception as e:
+            # If we can't set up logging, at least try to show a dialog
+            return None
+    return None
 
 
 class LogSignals(QObject):
@@ -80,7 +113,9 @@ class JarvisSystemTray:
 
         # Initialize state
         self.daemon_process: Optional[subprocess.Popen] = None
+        self.daemon_thread: Optional[QThread] = None
         self.is_listening = False
+        self.is_bundled = getattr(sys, 'frozen', False)
 
         # Kill any orphaned Jarvis processes from previous sessions
         self.cleanup_orphaned_processes()
@@ -137,6 +172,8 @@ class JarvisSystemTray:
     def cleanup_on_exit(self) -> None:
         """Cleanup when app is exiting."""
         debug_log("cleaning up on exit", "desktop")
+        if self.is_listening:
+            self.stop_daemon()
         if self.daemon_process:
             try:
                 self.daemon_process.terminate()
@@ -205,7 +242,7 @@ class JarvisSystemTray:
         try:
             # Ensure directory exists
             directory_path.mkdir(parents=True, exist_ok=True)
-            
+
             # Open directory based on platform
             if sys.platform == "darwin":  # macOS
                 subprocess.Popen(["open", str(directory_path)])
@@ -213,7 +250,7 @@ class JarvisSystemTray:
                 os.startfile(str(directory_path))
             else:  # Linux and other Unix-like systems
                 subprocess.Popen(["xdg-open", str(directory_path)])
-            
+
             debug_log(f"opened {directory_name} directory: {directory_path}", "desktop")
             self.log_signals.new_log.emit(f"📂 Opened {directory_name} directory\n")
         except Exception as e:
@@ -297,26 +334,103 @@ class JarvisSystemTray:
     def start_daemon(self) -> None:
         """Start the Jarvis daemon."""
         try:
-            # Find the Python executable and jarvis module
-            python_exe = sys.executable
+            if self.is_bundled:
+                # When bundled, run daemon in a QThread since Qt components may be used
 
-            # Start daemon as a subprocess
-            self.daemon_process = subprocess.Popen(
-                [python_exe, "-m", "jarvis.main"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,  # Merge stderr into stdout
-                stdin=subprocess.PIPE,
-                text=True,
-                bufsize=1,
-            )
+                class DaemonThread(QThread):
+                    """QThread to run the daemon."""
+                    def __init__(self, log_signals):
+                        super().__init__()
+                        self.log_signals = log_signals
 
-            # Start log reader thread
-            log_thread = threading.Thread(
-                target=self._read_daemon_logs,
-                daemon=True
-            )
-            log_thread.start()
-            self.log_reader_threads.append(log_thread)
+                    def run(self):
+                        """Run the daemon in this QThread."""
+                        import sys as sys_module
+                        old_stdout = sys_module.stdout
+                        old_stderr = sys_module.stderr
+
+                        try:
+                            # Redirect stdout/stderr to capture logs
+                            class LogWriter:
+                                def __init__(self, signal_emitter):
+                                    self.signal_emitter = signal_emitter
+                                    self.buffer = ""
+
+                                def write(self, text):
+                                    if text:
+                                        self.buffer += text
+                                        if '\n' in self.buffer:
+                                            lines = self.buffer.split('\n')
+                                            self.buffer = lines[-1]
+                                            for line in lines[:-1]:
+                                                if line.strip():
+                                                    self.signal_emitter.emit(line + '\n')
+
+                                def flush(self):
+                                    if self.buffer.strip():
+                                        self.signal_emitter.emit(self.buffer)
+                                        self.buffer = ""
+
+                            log_writer = LogWriter(self.log_signals.new_log.emit)
+                            sys_module.stdout = log_writer
+                            sys_module.stderr = log_writer
+
+                            try:
+                                # Import and run the daemon
+                                from jarvis.daemon import main as daemon_main
+                                self.log_signals.new_log.emit("🚀 Jarvis daemon started\n")
+                                self.log_signals.new_log.emit("📋 Initializing daemon components...\n")
+
+                                # Run daemon - this should run the main loop
+                                daemon_main()
+
+                                self.log_signals.new_log.emit("⏸️ Daemon main() returned (unexpected)\n")
+                            except KeyboardInterrupt:
+                                self.log_signals.new_log.emit("⏸️ Daemon interrupted\n")
+                            except Exception as e:
+                                error_msg = f"❌ Daemon runtime error: {str(e)}\n{traceback.format_exc()}\n"
+                                self.log_signals.new_log.emit(error_msg)
+                                # Also try to log via debug_log (though it might not work)
+                                try:
+                                    debug_log(f"daemon thread error: {e}", "desktop")
+                                except:
+                                    pass
+                            finally:
+                                sys_module.stdout = old_stdout
+                                sys_module.stderr = old_stderr
+                        except Exception as e:
+                            # Outer exception handler for setup errors
+                            error_msg = f"❌ Daemon setup error: {str(e)}\n{traceback.format_exc()}\n"
+                            try:
+                                self.log_signals.new_log.emit(error_msg)
+                            except:
+                                # If we can't emit, at least try stdout
+                                print(error_msg, file=old_stderr)
+
+                self.daemon_thread = DaemonThread(self.log_signals)
+                # Connect finished signal to reset UI state
+                self.daemon_thread.finished.connect(lambda: self._on_daemon_finished())
+                self.daemon_thread.start()
+            else:
+                # When not bundled, use subprocess as before
+                python_exe = sys.executable
+                self.daemon_process = subprocess.Popen(
+                    [python_exe, "-m", "jarvis.main"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    stdin=subprocess.PIPE,
+                    text=True,
+                    bufsize=1,
+                )
+
+                # Start log reader thread
+                log_thread = threading.Thread(
+                    target=self._read_daemon_logs,
+                    daemon=True
+                )
+                log_thread.start()
+                self.log_reader_threads.append(log_thread)
+                self.log_signals.new_log.emit("🚀 Jarvis daemon started\n")
 
             self.is_listening = True
             self.toggle_action.setText("⏸️ Stop Listening")
@@ -330,18 +444,26 @@ class JarvisSystemTray:
                 2000
             )
 
-            self.log_signals.new_log.emit("🚀 Jarvis daemon started\n")
             debug_log("daemon started from desktop app", "desktop")
 
         except Exception as e:
             debug_log(f"failed to start daemon: {e}", "desktop")
-            self.log_signals.new_log.emit(f"❌ Failed to start: {str(e)}\n")
+            self.log_signals.new_log.emit(f"❌ Failed to start: {str(e)}\n{traceback.format_exc()}\n")
             self.tray_icon.showMessage(
                 "Error Starting Jarvis",
                 f"Failed to start: {str(e)}",
                 QSystemTrayIcon.MessageIcon.Critical,
                 3000
             )
+
+    def _on_daemon_finished(self) -> None:
+        """Called when daemon thread finishes."""
+        if self.is_listening:
+            self.is_listening = False
+            self.toggle_action.setText("▶️ Start Listening")
+            self.status_action.setText("⚪ Status: Stopped")
+            self.update_icon()
+            self.daemon_thread = None
 
     def _read_daemon_logs(self) -> None:
         """Read logs from daemon subprocess in a background thread."""
@@ -358,7 +480,19 @@ class JarvisSystemTray:
     def stop_daemon(self) -> None:
         """Stop the Jarvis daemon."""
         try:
-            if self.daemon_process:
+            if self.is_bundled and self.daemon_thread:
+                # When running in a QThread, request termination
+                # The daemon will handle cleanup via signal handlers
+                self.log_signals.new_log.emit("⏸️ Stopping Jarvis daemon...\n")
+                # Send SIGINT to current process (daemon thread should handle it)
+                os.kill(os.getpid(), signal.SIGINT)
+                # Wait for thread to finish (with timeout)
+                if not self.daemon_thread.wait(3000):  # 3 second timeout
+                    # Thread didn't finish, force terminate
+                    self.daemon_thread.terminate()
+                    self.daemon_thread.wait(1000)
+                self.daemon_thread = None
+            elif self.daemon_process:
                 # Send SIGINT for graceful shutdown
                 if sys.platform == "win32":
                     self.daemon_process.send_signal(signal.CTRL_C_EVENT)
@@ -395,8 +529,20 @@ class JarvisSystemTray:
             self.log_signals.new_log.emit(f"❌ Failed to stop: {str(e)}\n")
 
     def check_daemon_status(self) -> None:
-        """Check if the daemon process is still running."""
-        if self.daemon_process:
+        """Check if the daemon process/thread is still running."""
+        if self.is_bundled and self.daemon_thread:
+            # Check if QThread is still running
+            if self.daemon_thread.isFinished() and self.is_listening:
+                # Thread has terminated
+                self._on_daemon_finished()
+                self.tray_icon.showMessage(
+                    "Jarvis Stopped",
+                    "Voice assistant process ended unexpectedly",
+                    QSystemTrayIcon.MessageIcon.Warning,
+                    3000
+                )
+                debug_log("daemon thread ended unexpectedly", "desktop")
+        elif self.daemon_process:
             # Check if process is still alive
             poll = self.daemon_process.poll()
             if poll is not None:
@@ -434,12 +580,22 @@ class JarvisSystemTray:
 
 def main() -> int:
     """Main entry point for the desktop app."""
+    # Set up crash logging for bundled apps
+    crash_log_file = setup_crash_logging()
+
+    print("Starting Jarvis Desktop App...")
+    print(f"Python executable: {sys.executable}")
+    print(f"Working directory: {os.getcwd()}")
+    print(f"__file__: {__file__}")
+    print()
+
     # Set up signal handlers for clean shutdown
     import signal
     tray_instance = None
 
     def signal_handler(signum, frame):
         """Handle termination signals."""
+        print(f"Received signal {signum}, shutting down...")
         if tray_instance:
             tray_instance.cleanup_on_exit()
         sys.exit(0)
@@ -448,10 +604,50 @@ def main() -> int:
     signal.signal(signal.SIGTERM, signal_handler)
 
     try:
+        print("Creating QApplication...")
+        # Test if we can create a QApplication
+        from PyQt6.QtWidgets import QApplication
+        print(f"QApplication imported successfully")
+
+        print("Initializing JarvisSystemTray...")
         tray_instance = JarvisSystemTray()
+        print("JarvisSystemTray initialized successfully")
+
+        if crash_log_file:
+            # Show notification with log file location
+            from PyQt6.QtWidgets import QSystemTrayIcon
+            tray_instance.tray_icon.showMessage(
+                "Jarvis Started",
+                f"Crash logs available at:\n{crash_log_file}",
+                QSystemTrayIcon.MessageIcon.Information,
+                3000
+            )
+
+        print("Starting event loop...")
         return tray_instance.run()
     except Exception as e:
-        debug_log(f"desktop app fatal error: {e}", "desktop")
+        error_msg = f"desktop app fatal error: {e}\n{traceback.format_exc()}"
+        print(error_msg)
+        debug_log(error_msg, "desktop")
+
+        # Try to show an error dialog if possible
+        try:
+            from PyQt6.QtWidgets import QApplication, QMessageBox
+            if not QApplication.instance():
+                app = QApplication(sys.argv)
+
+            msg = QMessageBox()
+            msg.setIcon(QMessageBox.Icon.Critical)
+            msg.setWindowTitle("Jarvis Desktop App Error")
+            msg.setText("Failed to start Jarvis Desktop App")
+            msg.setDetailedText(str(e) + "\n\n" + traceback.format_exc())
+            if crash_log_file:
+                msg.setInformativeText(f"Check log file at:\n{crash_log_file}")
+            msg.exec()
+        except:
+            # Can't show dialog, error is already logged
+            pass
+
         return 1
 
 

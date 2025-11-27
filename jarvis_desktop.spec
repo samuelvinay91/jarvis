@@ -6,6 +6,7 @@ Builds a standalone executable for Windows, macOS, and Linux
 
 import sys
 from pathlib import Path
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 block_cipher = None
 
@@ -17,6 +18,18 @@ src_path = project_root / 'src'
 datas = [
     (str(src_path / 'jarvis' / 'desktop_assets' / '*.png'), 'jarvis/desktop_assets'),
 ]
+
+# Collect Qt plugins for system tray functionality
+try:
+    import PyQt6
+    qt_path = Path(PyQt6.__file__).parent
+    # Add Qt plugins for platform integration (needed for system tray on macOS)
+    datas.extend([
+        (str(qt_path / 'Qt6' / 'plugins' / 'platforms'), 'PyQt6/Qt6/plugins/platforms'),
+        (str(qt_path / 'Qt6' / 'plugins' / 'styles'), 'PyQt6/Qt6/plugins/styles'),
+    ])
+except Exception as e:
+    print(f"Warning: Could not collect Qt plugins: {e}")
 
 # Hidden imports that PyInstaller might miss
 hiddenimports = [
@@ -63,6 +76,7 @@ hiddenimports = [
     'PyQt6.QtCore',
     'PyQt6.QtGui',
     'PyQt6.QtWidgets',
+    'PyQt6.sip',
     'psutil',
 ]
 
@@ -75,12 +89,78 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=['psycopg2'],  # Exclude psycopg2 entirely - not used and causes OpenSSL conflicts
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
     cipher=block_cipher,
     noarchive=False,
 )
+
+# On macOS, ensure OpenSSL libraries are bundled properly
+if sys.platform == 'darwin':
+    # Remove any psycopg2 binaries and OpenCV's bundled OpenSSL (should be excluded already, but be safe)
+    filtered_binaries = []
+    for binary in a.binaries:
+        name = binary[0]
+        # Exclude psycopg2 entirely
+        if 'psycopg2' in name.lower():
+            print(f"Excluding psycopg2: {name}")
+            continue
+        # Exclude OpenCV's bundled OpenSSL libraries (they conflict with Python's SSL module)
+        # Check both the binary name and the full path
+        binary_path = binary[1] if len(binary) > 1 else ''
+        if (('cv2' in name.lower() or 'cv2' in str(binary_path).lower()) and
+            ('libcrypto' in name.lower() or 'libssl' in name.lower() or
+             'libcrypto' in str(binary_path).lower() or 'libssl' in str(binary_path).lower())):
+            print(f"Excluding OpenCV bundled OpenSSL: {name} ({binary_path})")
+            continue
+        filtered_binaries.append(binary)
+
+    # Find and bundle OpenSSL libraries from Python's dependencies
+    # Python's SSL module needs these, and they should come from Python's installation
+    python_executable = sys.executable
+    python_lib_dir = Path(python_executable).parent.parent / 'lib'
+
+    # Try to find OpenSSL in Python's lib directory or common locations
+    openssl_candidates = [
+        # Check Python's lib directory (pyenv, virtualenv, etc.)
+        python_lib_dir / 'libssl.3.dylib',
+        python_lib_dir / 'libcrypto.3.dylib',
+        # Check Homebrew locations (will bundle these into the app)
+        Path('/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib'),
+        Path('/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib'),
+        Path('/opt/homebrew/lib/libssl.3.dylib'),
+        Path('/opt/homebrew/lib/libcrypto.3.dylib'),
+        # Check system locations
+        Path('/usr/local/lib/libssl.3.dylib'),
+        Path('/usr/local/lib/libcrypto.3.dylib'),
+    ]
+
+    openssl_libs = {
+        'libssl.3.dylib': None,
+        'libcrypto.3.dylib': None,
+    }
+
+    # Find existing OpenSSL libraries
+    for candidate in openssl_candidates:
+        lib_name = candidate.name
+        if lib_name in openssl_libs and candidate.exists() and openssl_libs[lib_name] is None:
+            openssl_libs[lib_name] = candidate
+            print(f"Found OpenSSL library: {candidate}")
+
+    # Remove any existing libssl/libcrypto entries first
+    filtered_binaries = [b for b in filtered_binaries
+                        if not (b[0] == 'libssl.3.dylib' or b[0] == 'libcrypto.3.dylib')]
+
+    # Add found OpenSSL libraries
+    for lib_name, lib_path in openssl_libs.items():
+        if lib_path and lib_path.exists():
+            print(f"Bundling OpenSSL: {lib_path} as {lib_name}")
+            filtered_binaries.append((lib_name, str(lib_path), 'BINARY'))
+        else:
+            print(f"Warning: OpenSSL library {lib_name} not found - SSL may not work!")
+
+    a.binaries = filtered_binaries
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
@@ -93,11 +173,11 @@ if sys.platform == 'darwin':
         [],
         exclude_binaries=True,
         name='Jarvis',
-        debug=False,
+        debug=True,  # Enable debug mode for troubleshooting
         bootloader_ignore_signals=False,
         strip=False,
         upx=True,
-        console=False,
+        console=True,  # Enable console to see startup errors
         disable_windowed_traceback=False,
         argv_emulation=False,
         target_arch=None,
@@ -105,7 +185,7 @@ if sys.platform == 'darwin':
         entitlements_file=None,
         icon=str(src_path / 'jarvis' / 'desktop_assets' / 'icon_idle.png'),
     )
-    
+
     coll = COLLECT(
         exe,
         a.binaries,
@@ -116,7 +196,7 @@ if sys.platform == 'darwin':
         upx_exclude=[],
         name='Jarvis',
     )
-    
+
     app = BUNDLE(
         coll,
         name='Jarvis.app',
@@ -127,6 +207,82 @@ if sys.platform == 'darwin':
             'LSUIElement': '1',  # Hide from dock
         },
     )
+
+    # Post-build: Ensure OpenSSL libraries are correct and remove conflicting ones
+    import shutil
+    frameworks_dir = Path('dist/Jarvis.app/Contents/Frameworks')
+
+    # Remove OpenCV's bundled OpenSSL libraries (they conflict with Python's SSL)
+    # Try both possible directory names
+    for dylibs_dir_name in ['__dot__dylibs', '.dylibs']:
+        cv2_dylibs_dir = frameworks_dir / 'cv2' / dylibs_dir_name
+        if cv2_dylibs_dir.exists():
+            for lib_name in ['libssl.3.dylib', 'libcrypto.3.dylib']:
+                cv2_lib = cv2_dylibs_dir / lib_name
+                if cv2_lib.exists():
+                    cv2_lib.unlink()
+                    print(f"Removed OpenCV bundled OpenSSL: {cv2_lib}")
+
+    # Also check Resources directory
+    resources_dir = Path('dist/Jarvis.app/Contents/Resources')
+    cv2_resources_dylibs = resources_dir / 'cv2' / '.dylibs'
+    if cv2_resources_dylibs.exists():
+        for lib_name in ['libssl.3.dylib', 'libcrypto.3.dylib']:
+            cv2_lib = cv2_resources_dylibs / lib_name
+            if cv2_lib.exists():
+                cv2_lib.unlink()
+                print(f"Removed OpenCV bundled OpenSSL from Resources: {cv2_lib}")
+
+    # Find OpenSSL libraries that were bundled (from the binaries we added)
+    bundled_openssl = {}
+    for binary in a.binaries:
+        if binary[0] in ['libssl.3.dylib', 'libcrypto.3.dylib']:
+            bundled_openssl[binary[0]] = Path(binary[1])
+
+    # Also check the source paths we used during build
+    openssl_source_paths = {
+        'libssl.3.dylib': Path('/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib'),
+        'libcrypto.3.dylib': Path('/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib'),
+    }
+    # Fallback to homebrew lib if openssl@3 not found
+    if not openssl_source_paths['libssl.3.dylib'].exists():
+        openssl_source_paths = {
+            'libssl.3.dylib': Path('/opt/homebrew/lib/libssl.3.dylib'),
+            'libcrypto.3.dylib': Path('/opt/homebrew/lib/libcrypto.3.dylib'),
+        }
+
+    # Fix any broken symlinks in Frameworks and ensure correct libraries are in place
+    for lib_name in ['libssl.3.dylib', 'libcrypto.3.dylib']:
+        lib_path = frameworks_dir / lib_name
+        if lib_path.exists():
+            if lib_path.is_symlink():
+                # Check if symlink is broken
+                try:
+                    lib_path.resolve(strict=True)
+                    # Symlink is valid, skip
+                    continue
+                except (OSError, RuntimeError):
+                    # Broken symlink - remove it
+                    lib_path.unlink()
+                    print(f"Removed broken symlink: {lib_path}")
+            else:
+                # File exists and is not a symlink, check if it's valid
+                if lib_path.stat().st_size > 0:
+                    # File looks valid, skip
+                    continue
+
+        # Library doesn't exist or was removed - copy from source
+        source_lib = None
+        if lib_name in bundled_openssl and bundled_openssl[lib_name].exists():
+            source_lib = bundled_openssl[lib_name]
+        elif lib_name in openssl_source_paths and openssl_source_paths[lib_name].exists():
+            source_lib = openssl_source_paths[lib_name]
+
+        if source_lib and source_lib.exists():
+            shutil.copy2(source_lib, lib_path)
+            print(f"Fixed OpenSSL library: {source_lib} -> {lib_path}")
+        else:
+            print(f"Warning: Could not find source for {lib_name}")
 
 elif sys.platform == 'win32':
     # Windows: Create single executable
